@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------------------------------------
 #define _FW_NAME     "SCSGATE_32"
-#define _FW_VERSION  "VER_9.002 "
+#define _FW_VERSION  "VER_9.003 "
 #define _ESP_CORE    "esp32-2.5.2"
 // ========================================================================================================
 
@@ -168,20 +168,12 @@ const int pinLed = 8;
 #include <esp_wifi.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
-//#include <AsyncJson.h>
-//#include <ArduinoJson.h>
-//#include <vector>
-
 #include <HTTPClient.h>
-//#include <ESP8266httpUpdate.h>
-
 #include <mDNS.h>
-#include "PubSubClient.h"
+#include <PubSubClient.h>
 #include <WiFiUdp.h>
-
 #include <Arduino.h>
 #include <ArduinoOTA.h>
-
 #include "esp_ota_ops.h"
 #include "esp_image_format.h"
 #include "esp_app_format.h"
@@ -348,6 +340,11 @@ AsyncEventSource eventity("/eventity");
 // =======================================================================================================================
 
 #include <EEPROM.h>
+#include <nvs_flash.h>
+#include <nvs.h>
+#include <map>
+uint8_t  ee_error = 0;
+
 
 #ifdef USE_TCPSERVER
   WiFiServer tcpserver(5045);
@@ -525,10 +522,10 @@ File   picFw;
 #define INNERWAIT   90  // inner loop delay
 #define OUTERWAIT  120  // outer loop delay
 
-signed int now;
-signed int prevTime = 0;  
-signed int lastMsg = 0;
-signed int lastCheck = 0; 
+unsigned int now;
+unsigned int prevTime = 0;  
+unsigned int lastMsg = 0;
+unsigned int lastCheck = 0; 
 char       badCheck = 0;  
 
 int  counter;
@@ -587,7 +584,7 @@ WiFiUDP udpConnection;
 
 
 // -----------------------------------------------------------------------------------------------------------------------------------------------
-#define MAXEEPROM 4096  // 4096 is the MAX eeprom size in esp8266 
+#define MAXEEPROM 512  
 #define EESIGNATURE_FROM     0x5A 
 #define EESIGNATURE          0x5B 
 
@@ -607,7 +604,6 @@ WiFiUDP udpConnection;
 #define E_MQTT_LOG    305  // mqtt_log      max 1
 #define E_MQTT_PERSISTENCE 306  // mqtt_persistence      max 1
 #define E_ALEXA       307		// alexa interface max 1
-#define E_FILLER      308		// a disposizione  max 16
 
 // =======================================================================================================================
 char alexa_BUS_ix[MY_ENTITA];     // index:id alexa, contenuto: device index
@@ -1205,51 +1201,93 @@ const char* codifica_codice_a_tipo(uint8_t codice, uint8_t forza=0) {
 
 
 #include <Preferences.h>
+// ============================================================================================================================
 
+#pragma pack(push, 1)
+struct DispositivoSCS_NVS {
+    uint8_t id;
+    char address[3];
+    uint8_t tipo_codice;
+    char descrizione[25];
+    char valore_max[4];
+    char alexa_id;
+};
+#pragma pack(pop)
+
+// Funzione di supporto per parsare una singola riga CSV legacy ("id,addr,tipo,desc,vmax,alexa")
+void parse_legacy_csv(const String& csv, DispositivoSCS& dest) {
+    int p1 = csv.indexOf(',');
+    int p2 = csv.indexOf(',', p1 + 1);
+    int p3 = csv.indexOf(',', p2 + 1);
+    int p4 = csv.indexOf(',', p3 + 1);
+    int p5 = csv.indexOf(',', p4 + 1);
+
+    if (p1 < 0 || p2 < 0 || p3 < 0 || p4 < 0 || p5 < 0) return;
+
+    dest.id = (uint8_t)csv.substring(0, p1).toInt();
+    
+    String addr = csv.substring(p1 + 1, p2);
+    strncpy(dest.address, addr.c_str(), sizeof(dest.address) - 1);
+    dest.address[sizeof(dest.address) - 1] = '\0';
+
+    dest.tipo_codice = (uint8_t)csv.substring(p2 + 1, p3).toInt();
+
+    String desc = csv.substring(p3 + 1, p4);
+    strncpy(dest.descrizione, desc.c_str(), sizeof(dest.descrizione) - 1);
+    dest.descrizione[sizeof(dest.descrizione) - 1] = '\0';
+
+    String vmax = csv.substring(p4 + 1, p5);
+    strncpy(dest.valore_max, vmax.c_str(), sizeof(dest.valore_max) - 1);
+    dest.valore_max[sizeof(dest.valore_max) - 1] = '\0';
+
+    dest.alexa_id = (char)csv.substring(p5 + 1).toInt();
+    dest.valido = (dest.id != 0) ? 1 : 0;
+}
+// ---------------------------------------------------------------------------------------------------------------
 void salva_dispositivi_preferences() {
     Preferences prefs;
-	uint8_t counter = 0;
-    // Apre il namespace "scs_data" (il flag false significa "modalità scrittura")
     if (prefs.begin("scs_data", false)) {
-        
+        // Libera lo spazio prima di scrivere per evitare frammentazione
+        prefs.clear();
+
         prefs.putUChar("tap_pct", sistema_scs.tapparelle_percentuale);
-        
-        for (int i = 0; i < MY_ENTITA; i++) {
-            String chiave = "d" + String(i);
+
+        const int META = MY_ENTITA / 2; // 64 dispositivi per blocco
+        DispositivoSCS_NVS blocco[META];
+        uint8_t counter = 0;
+
+        for (int b = 0; b < 2; b++) {
+            memset(blocco, 0, sizeof(blocco));
+            int offset = b * META;
+
+            for (int i = 0; i < META; i++) {
+                int idx = offset + i;
+                if ((sistema_scs.elenco[idx].id != 0) && (sistema_scs.elenco[idx].valido == 1)) {
+                    blocco[i].id = sistema_scs.elenco[idx].id;
+                    memcpy(blocco[i].address, sistema_scs.elenco[idx].address, sizeof(blocco[i].address));
+                    blocco[i].tipo_codice = sistema_scs.elenco[idx].tipo_codice;
+                    memcpy(blocco[i].descrizione, sistema_scs.elenco[idx].descrizione, sizeof(blocco[i].descrizione));
+                    memcpy(blocco[i].valore_max, sistema_scs.elenco[idx].valore_max, sizeof(blocco[i].valore_max));
+                    blocco[i].alexa_id = sistema_scs.elenco[idx].alexa_id;
+                    counter++;
+                }
+            }
+
+            char chiave_blocco[10];
+            snprintf(chiave_blocco, sizeof(chiave_blocco), "blk_%d", b);
+            size_t scritti = prefs.putBytes(chiave_blocco, blocco, sizeof(blocco));
             
-            if ((sistema_scs.elenco[i].id != 0) && (sistema_scs.elenco[i].valido == 1)) {
-                char buffer_csv[128];
-                snprintf(buffer_csv, sizeof(buffer_csv), "%d,%s,%d,%s,%s,%d",
-                         sistema_scs.elenco[i].id,
-                         sistema_scs.elenco[i].address,
-                         sistema_scs.elenco[i].tipo_codice,
-                         sistema_scs.elenco[i].descrizione,
-                         sistema_scs.elenco[i].valore_max,
-                         sistema_scs.elenco[i].alexa_id);
-                         
-                prefs.putString(chiave.c_str(), buffer_csv);
-				counter++;
-            } else {
-                // Rimuove la chiave se lo slot è vuoto (gestisce l'assenza internamente senza errori)
-                prefs.remove(chiave.c_str());
+            if (scritti != sizeof(blocco)) {
+                ESP_LOGE("NVS_SCS", "❌ Errore scrittura %s (%d/%d byte)", chiave_blocco, scritti, sizeof(blocco));
             }
         }
-        prefs.end(); // Esegue il commit e chiude automaticamente
 
-        if (events.count() != 0) 
-        {
-          char buflog[120];
-          sprintf(buflog,"[%d] [CMD] Salvataggio NVS completato con Preferences! %d elementi",(millis()/100), counter);
-          events.send(buflog, "log", millis());
-        }
-  
-		ESP_LOGI("NVS_SCS", "💾 Salvataggio completato con Preferences!");
+        prefs.end();
+        ESP_LOGI("NVS_SCS", "💾 Salvataggio compatto completato! (%d elementi)", counter);
     }
 }
-
-
-
-void inizializza_e_leggi_dispositivi_preferences() {
+// ---------------------------------------------------------------------------------------------------------------
+void carica_dispositivi_preferences() {
     // Azzera preventivamente tutta la memoria RAM per partire da una situazione immacolata
     memset(&sistema_scs, 0, sizeof(ConfigurazioneGlobale));
     for (int i = 0; i < MY_ENTITA; i++) {
@@ -1268,52 +1306,46 @@ void inizializza_e_leggi_dispositivi_preferences() {
         memset(cardinfo[i].info_0, 0, sizeof(cardinfo[i].info_0));
     }
 
-    Preferences prefs;
 	uint8_t counter = 0;
 
-	// Apriamo il namespace "scs_data" in modalità sola lettura (true)
-    if (prefs.begin("scs_data", true)) {
-        
-        // Legge il flag tapparelle (se non esiste nella NVS, restituisce il valore di default 0)
-        sistema_scs.tapparelle_percentuale = prefs.getUChar("tap_pct", 0);
+    Preferences prefs;
+    if (!prefs.begin("scs_data", true)) { // Sola lettura
+        ESP_LOGW("NVS_SCS", "Namespace scs_data non trovato");
+        return;
+    }
 
-        // Ricostruisce l'array leggendo le singole stringhe CSV memorizzate
-        for (int i = 0; i < MY_ENTITA; i++) {
-            // CORRETTO: Portato a 16 byte per evitare stack overflow con indici alti (es. d10, d100)
-            char chiave[16];
-            snprintf(chiave, sizeof(chiave), "d%d", i);
+    sistema_scs.tapparelle_percentuale = prefs.getUChar("tap_pct", 0);
 
-            // Verifichiamo se la chiave esiste prima di allocare o leggere
-            if (prefs.isKey(chiave)) {
-                // Leggiamo la stringa direttamente dalla NVS
-                String csv_string = prefs.getString(chiave, "");
-                
-                if (csv_string.length() > 0) {
-                    int parsed_id = 0;
-                    int parsed_tipo = 1;
-                    char parsed_addr[4] = "";
-                    char parsed_desc[25] = "";
-                    char parsed_val_max[8] = "";
-                    int parsed_alexa_id = 0;
+    // 1. CASO NORMALE: Il nuovo formato binario esiste già
+    if (prefs.isKey("blk_0")) {
+        const int META = MY_ENTITA / 2;
+        DispositivoSCS_NVS blocco[META];
 
-                    // Parsing sicuro estraendo il puntatore char* della stringa Arduino (.c_str())
-                    sscanf(csv_string.c_str(), "%d,%[^,],%d,%[^,],%s", 
-                           &parsed_id, parsed_addr, &parsed_tipo, parsed_desc, parsed_val_max, &parsed_alexa_id);
+        for (int b = 0; b < 2; b++) {
+            char chiave_blocco[10];
+            snprintf(chiave_blocco, sizeof(chiave_blocco), "blk_%d", b);
 
-                    sistema_scs.elenco[i].id = parsed_id;
-                    sistema_scs.elenco[i].tipo_codice = (uint8_t)parsed_tipo;
-                    strcpy(sistema_scs.elenco[i].address, parsed_addr);
-                    strcpy(sistema_scs.elenco[i].descrizione, parsed_desc);
-                    strcpy(sistema_scs.elenco[i].valore_max, parsed_val_max);
-                    sistema_scs.elenco[i].alexa_id = parsed_alexa_id;
-                    
-                    set_device_default(i, 0);
-
-					counter++;
+            if (prefs.getBytes(chiave_blocco, blocco, sizeof(blocco)) == sizeof(blocco)) {
+                int offset = b * META;
+                for (int i = 0; i < META; i++) {
+                    int idx = offset + i;
+                    if (blocco[i].id != 0) {
+                        sistema_scs.elenco[idx].id = blocco[i].id;
+                        memcpy(sistema_scs.elenco[idx].address, blocco[i].address, sizeof(blocco[i].address));
+                        sistema_scs.elenco[idx].tipo_codice = blocco[i].tipo_codice;
+                        memcpy(sistema_scs.elenco[idx].descrizione, blocco[i].descrizione, sizeof(blocco[i].descrizione));
+                        memcpy(sistema_scs.elenco[idx].valore_max, blocco[i].valore_max, sizeof(blocco[i].valore_max));
+                        sistema_scs.elenco[idx].alexa_id = blocco[i].alexa_id;
+                        sistema_scs.elenco[idx].valido = 1;
+                        set_device_default(idx, 0);
+                    } else {
+                        sistema_scs.elenco[idx].id = 0;
+                        sistema_scs.elenco[idx].valido = 0;
+                    }
                 }
             }
         }
-        // Chiudiamo il database per liberare le risorse hardware della NVS
+        ESP_LOGI("NVS_SCS", "📂 Caricamento binario completato.");
         prefs.end();
         if (events.count() != 0) 
         {
@@ -1321,10 +1353,115 @@ void inizializza_e_leggi_dispositivi_preferences() {
             sprintf(buflog,"[%d] [CMD] Rilettura NVS completata con Preferences! %d elementi",(millis()/100), counter);
             events.send(buflog, "log", millis());
         }
+        rigenera_tabella_indice();
+        return;
     }
-  rigenera_tabella_indice();
+
+    // 2. CASO MIGRAZIONE: "blk_0" non esiste, controlliamo se ci sono le vecchie chiavi "d0".."d127"
+    ESP_LOGW("NVS_SCS", "🔄 Avvio migrazione automatica da formato CSV a binario...");
+    bool trovati_vecchi_dati = false;
+
+    for (int i = 0; i < MY_ENTITA; i++) {
+        sistema_scs.elenco[i].id = 0;
+        sistema_scs.elenco[i].valido = 0;
+
+        String chiave = "d" + String(i);
+        if (prefs.isKey(chiave.c_str())) {
+            String csv = prefs.getString(chiave.c_str(), "");
+            if (csv.length() > 0) {
+                parse_legacy_csv(csv, sistema_scs.elenco[i]);
+                if (sistema_scs.elenco[i].valido == 1) {
+                    trovati_vecchi_dati = true;
+                }
+            }
+        }
+    }
+    prefs.end();
+    rigenera_tabella_indice();
+
+    if (trovati_vecchi_dati) {
+        // Svuota le vecchie chiavi CSV e salva nel nuovo formato compatto
+        salva_dispositivi_preferences();
+        ESP_LOGI("NVS_SCS", "✅ Migrazione completata con successo!");
+        if (events.count() != 0) 
+        {
+            char buflog[120];
+            sprintf(buflog,"[%d] [CMD] Migrazione NVS completata con Preferences! %d elementi",(millis()/100), counter);
+            events.send(buflog, "log", millis());
+        }
+    } else {
+        ESP_LOGI("NVS_SCS", "Nessun dato precedente da migrare.");
+    }
+}
+// ---------------------------------------------------------------------------------------------------------------
+String getReportNVS() {
+    String out;
+    out.reserve(2048);
+
+    // 1. Statistiche generali della partizione
+    nvs_stats_t nvs_stats;
+    if (nvs_get_stats("nvs", &nvs_stats) == ESP_OK) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Usate: %d / %d entry (Libere: %d | Namespace: %d)\n\n",
+                 nvs_stats.used_entries, nvs_stats.total_entries,
+                 nvs_stats.free_entries, nvs_stats.namespace_count);
+        out += buf;
+    }
+
+    // 2. Iterazione delle chiavi presenti (API ESP-IDF 4.x / Arduino Core 2.x)
+    nvs_iterator_t it = nvs_entry_find("nvs", NULL, NVS_TYPE_ANY);
+
+    if (it == NULL) {
+        out += "Nessuna entry trovata o errore di lettura NVS.\n";
+        return out;
+    }
+
+    std::map<String, int> conteggioChiavi;
+    String dettagli;
+    dettagli.reserve(1500);
+
+    while (it != NULL) {
+        nvs_entry_info_t info;
+        nvs_entry_info(it, &info);
+        
+        // Filtra i namespace di sistema (Wi-Fi e calibrazione RF)
+        if (strcmp(info.namespace_name, "nvs.net80211") != 0 && 
+            strcmp(info.namespace_name, "phy") != 0) {
+            
+            String ns = String(info.namespace_name);
+            conteggioChiavi[ns]++;
+
+            char riga[128];
+            snprintf(riga, sizeof(riga), "NS: %-16s | Chiave: %-16s | Tipo: 0x%02X\n", 
+                     info.namespace_name, info.key, info.type);
+            dettagli += riga;
+        }
+
+        it = nvs_entry_next(it);
+    }
+    nvs_release_iterator(it);
+
+    // 3. Riepilogo raggruppato per Namespace
+    out += "=== RIEPILOGO PER NAMESPACE ===\n";
+    for (auto const& coppia : conteggioChiavi) {
+        char rigaNs[80];
+        snprintf(rigaNs, sizeof(rigaNs), "Namespace: %-16s -> %d chiavi\n", 
+                 coppia.first.c_str(), coppia.second);
+        out += rigaNs;
+    }
+
+    out += "\n=== DETTAGLIO CHIAVI ===\n";
+    out += dettagli;
+
+    return out;
 }
 
+
+
+
+
+
+// ============================================================================================================================
 void cancella_vecchia_eeprom() {
     Preferences prefs;
     
@@ -1379,6 +1516,221 @@ inline uint16_t wConvert(const char* aData) {
 inline uint16_t wConvert(const String& aData) {
   return wConvert(aData.c_str());
 }
+
+
+
+
+
+// =============================================================================================
+int currMqttError = 0; // Variabile globale per mostrare l'errore su pagina web o seriale
+int lastMqttError = 0; // Variabile globale per mostrare l'errore su pagina web o seriale
+unsigned long mqtt_pub_errors = 0;
+unsigned long mqtt_pub_ok = 0;
+// =============================================================================================
+const char* getMqttError(int state) {
+  switch (state) {
+    case 0:  return "OK (Nessun errore)";
+    case -4: return "TIMEOUT (-4: Server non risponde)";
+    case -3: return "CONN_LOST (-3: Connessione persa)";
+    case -2: return "CONNECT_FAILED (-2: Rete/TCP fallita - check WiFi/IP)";
+    case -1: return "DISCONNECTED (-1: Disconnesso)";
+    case 1:  return "BAD_PROTOCOL (1)";
+    case 2:  return "BAD_CLIENT_ID (2: ID duplicato)";
+    case 3:  return "UNAVAILABLE (3: Broker non disponibile)";
+    case 4:  return "BAD_CREDENTIALS (4: User/Pass errati)";
+    case 5:  return "UNAUTHORIZED (5: Non autorizzato)";
+    default: return "UNKNOWN";
+  }
+}
+// =============================================================================================
+const char* getResetReasonStr() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "Power-On (Accensione/Corrente tornata)";
+    case ESP_RST_EXT:       return "External Pin (Tasto Reset)";
+    case ESP_RST_SW:        return "Software (ESP.restart - es. mqtt_retrylimit)";
+    case ESP_RST_PANIC:     return "Crash / Exception (Errore firmware)";
+    case ESP_RST_INT_WDT:   return "Interrupt Watchdog (Loop bloccato)";
+    case ESP_RST_TASK_WDT:  return "Task Watchdog (Task bloccato)";
+    case ESP_RST_WDT:       return "Other Watchdog";
+    case ESP_RST_DEEPSLEEP: return "Wake from Deep Sleep";
+    case ESP_RST_BROWNOUT:  return "Brownout (Calo di tensione alimentatore!)";
+    case ESP_RST_SDIO:      return "SDIO Reset";
+    default:                return "Unknown";
+  }
+}
+// =============================================================================================
+void mqtt_publish(const char* topic, const char* payload, char persistence)
+{
+
+//  client.loop(); // Sincronizza lo stato del socket PRIMA di inviare
+//  if (client.connected())
+//  {
+
+  if (client.publish(topic, payload, persistence))
+  {
+    mqtt_pub_ok++;
+  }
+  else
+  {
+    mqtt_pub_errors++;
+    #ifdef DEBUG
+    Serial.printf("ERRORE PUBLISH! Topic len: %d, Payload len: %d, State: %d\n", 
+                  strlen(cTopic), strlen(actionc), client.state());
+    #endif
+    if (events.count() != 0) 
+    {
+        char buflog[128];
+        sprintf(buflog,"[%d] * MQTT publish error : %s - %s ",(millis()/100), topic, payload);
+        events.send(buflog, "log", millis());
+    }
+
+    // Se non è più realmente connesso, forza subito il recupero senza aspettare
+    if (!client.connected())
+    {
+      currMqttError = client.state();
+      mqttopen = 1;
+      lastMsg = now; 
+    }
+  }
+}
+// =============================================================================================
+char mqtt_reconnect(void)
+{
+    bool rc = false;
+    const char* clientId = "ESP" _modo "gate" _FW_VERSION;
+    const char* statusTopic = "scs/dispositivo/status";
+
+    if ((mqtt_user[0] != 0x00) && (mqtt_password[0] != 0x00))
+    {
+      // Connessione con utente/password + Last Will ("offline")
+      rc = client.connect(clientId, mqtt_user, mqtt_password, statusTopic, 1, true, "offline");
+    }
+    else
+    {
+      // Connessione anonima + Last Will ("offline")
+      rc = client.connect(clientId, statusTopic, 1, true, "offline");
+    }
+
+    if (rc)
+    {
+      mqtt_publish(statusTopic, "online", true);
+      lastMqttError = currMqttError;
+      currMqttError = 0;
+      return 2;
+    }
+    else
+    {
+      // Leggi l'errore PRIMA di qualsiasi altra operazione
+      currMqttError = client.state();
+      return 1;
+    }
+}
+// =============================================================================================
+void mqtt_keepalive(void)
+{
+    if (mqttopen == 0) return;
+
+    unsigned long now = millis();
+
+    // 1. Controllo preliminare WiFi
+    if (WiFi.status() != WL_CONNECTED) 
+    {
+      if (mqttopen != 1) {
+        mqttopen = 1;
+        lastMsg = now;
+      }
+      return;
+    }
+
+    if (mqttopen == 3)
+    {
+      if (!client.loop())
+      {
+        currMqttError = client.state();
+        #ifdef DEBUG
+        Serial.printf("MQTT Perso! Motivo (%d): %s\n", currMqttError, getMqttError(currMqttError));
+        #endif
+        if (events.count() != 0) 
+        {
+            char buflog[256];
+            sprintf(buflog,"[%d] * MQTT lost connection: %s ",(millis()/100), getMqttError(currMqttError));
+            events.send(buflog, "log", millis());
+        }
+        mqttopen = 1;
+        lastMsg = now;
+      }
+    }
+    else if (mqttopen == 2)
+    {
+      client.loop();
+      bool s1 = client.subscribe(SUBSCRIBE1);
+      bool s2 = client.subscribe(SUBSCRIBE2);
+      bool s3 = client.subscribe(SUBSCRIBE3);
+      
+      if (s1 && s2 && s3) {
+        mqttopen = 3;
+      } else {
+        currMqttError = client.state();
+        mqttopen = 1;
+      }
+    }
+    else if (mqttopen == 1)
+    {
+      if ((now - lastMsg) > 10000) // ogni 10 secondi
+      {
+        lastMsg = now;
+        mqttopen = mqtt_reconnect();
+        mqtt_connections++;
+
+        if (mqttopen == 2)
+        {
+          mqtt_retry = 0;
+          #ifdef DEBUG
+          Serial.println("MQTT Connesso e pronto");
+          #endif
+        }
+        else
+        {
+          mqtt_retry++;
+          #ifdef DEBUG
+          Serial.printf("MQTT Fallito (%d): %s - Tentativo %d\n", currMqttError, getMqttError(currMqttError), mqtt_retry);
+          #endif
+
+          if ((mqtt_retrylimit > 0) && (mqtt_retry > mqtt_retrylimit))
+          {
+            ESP.restart();
+          }
+        }
+      }
+    }
+}
+
+String getUptimeStr() {
+  unsigned long sec = millis() / 1000;
+  unsigned long days = sec / 86400;
+  sec %= 86400;
+  unsigned long hours = sec / 3600;
+  sec %= 3600;
+  unsigned long mins = sec / 60;
+  sec %= 60;
+
+  char buf[32];
+  if (days > 0) {
+    snprintf(buf, sizeof(buf), "%lud %02lu:%02lu:%02lu", days, hours, mins, sec);
+  } else {
+    snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu", hours, mins, sec);
+  }
+  return String(buf);
+}
+
+
+
+
+
+
+
+
+
 // =============================================================================================
 // devtype: 1=SWITCH, 3=LIGHT, 4=LIGHT, 8=COVER, 11=GENERIC, 14=ALARM BOARD, 15=termostato, 18=COVER, 19=COVER PCT
 size_t MQTTnewdiscover(char devtype, const char* addrDevice, const char* nomeDevice, char* logBuffer, size_t logMaxLen)
@@ -1451,7 +1803,7 @@ size_t MQTTnewdiscover(char devtype, const char* addrDevice, const char* nomeDev
     snprintf(payload + len, sizeof(payload) - len, "%s%s%s%s",
              addrDevice, NEW_UNIQUE_ID, addrDevice, NEW_DEVICE_END);
 
-    client.publish(topic, payload, false);
+    mqtt_publish(topic, payload, false);
 
     if (logBuffer != nullptr && logMaxLen > 0)
     {
@@ -1479,44 +1831,15 @@ void WriteError(const char *msgLog)
   char Log[250];
   snprintf_P(Log, sizeof(Log), "%lu - %s", millis(), msgLog);
   if (mqttopen == 3)
-    client.publish(_MODO "ERROR", Log, 0);
+    mqtt_publish(_MODO "ERROR", Log, 0);
 }
 void WriteError(String msgLog)
 {
   char Log[250];
   snprintf_P(Log, sizeof(Log), "%lu - %s", millis(), msgLog.c_str());
   if (mqttopen == 3)
-    client.publish(_MODO "ERROR", Log, 0);
+    mqtt_publish(_MODO "ERROR", Log, 0);
 }
-// =============================================================================================
-char reconnect()
-{
-  {
-    char rc;
-    if ((mqtt_user[0] != 0x00) && (mqtt_password[0] != 0x00))
-    {
-      rc = client.connect("ESP" _modo "gate" _FW_VERSION, mqtt_user, mqtt_password);
-    }
-    else
-    {
-      rc = client.connect("ESP" _modo "gate" _FW_VERSION);
-    }
-
-    if (rc)
-      return 2;
-    else
-    {
-      client.disconnect();
-      return 1;
-    }
-  }
-}
-
-
-
-
-
-
 
 
 
@@ -1689,7 +2012,7 @@ void MqttCallback(char* topic, byte* payload, unsigned int length)
     // Formatta direttamente il valore esadecimale di 'device' a 2 cifre (es. 0A)
     snprintf(fullReplyTopic, sizeof(fullReplyTopic), "%s%02X", rtopicBase, device);
     
-    client.publish(fullReplyTopic, outPayload, mqtt_persistence);
+    mqtt_publish(fullReplyTopic, outPayload, mqtt_persistence);
   }
 
 
@@ -2801,7 +3124,7 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
             if ((comandoRicevuto == "reload") || (comandoRicevuto == "RELOAD"))
             {
 #ifdef MY_TABELLA
-			  inizializza_e_leggi_dispositivi_preferences();
+			  carica_dispositivi_preferences();
               events.send("Entità ricaricate - fai refresh pagina /dispositivi ", "log", millis());
               delay(5);
 #endif
@@ -3036,7 +3359,8 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
       WriteEEP(qrip, E_ROUTIP);
       WriteEEP(qport, E_PORT);
       
-      EEPROM.commit();
+      if (!EEPROM.commit())
+          ee_error |= 0x02;
 
       content = "{\"Success\":\"saved to eeprom... reset to boot into new wifi\"}";
       statusCode = 200;
@@ -3159,6 +3483,7 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
           content += "NO";
         content += "</li>";
 
+
         content += "<li>";
         if (mqttopen == 0)
           content += "MQTT connection is CLOSED ";
@@ -3170,44 +3495,70 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
           content += "MQTT connection is OPEN ";
 
 
-        if (alexaParam  == 'y')
+        if (mqttopen > 0)
         {
-          content += "</li>";
+          content += " - model: ";
+          if (domoticMode == 'd')
+            content += "DOMOTICZ";
+          else if (domoticMode == 'h')
+            content += "HOMEASSISTANT";
+          else if (domoticMode == 'D')
+            content += "DOMOTICZ 1-2";
+          else if (domoticMode == 'H')
+            content += "HOMEASSISTANT 1-2";
+          else
+            content += "GENERIC";
+        }
+        content += "</li>";
+
+
+
+        if (alexaParam == 'y')
+        {
           content += "<li>fauxmo ECHO DOT direct connection</li>";
           sprintf(temp, "<li>  %d devices added - ", id_fauxmo + 1);
           content += temp;
           sprintf(temp, "  %d devices discovered</li>", fauxmo.discovered());
           content += temp;
         }
-        else
+
+        if (mqttopen)
         {
           content += " - broker is: ";
           content += mqtt_server;
           content += "   port: ";
           content += mqtt_port;
 
-          content += "  - ";
-          content += " conn.retry: ";
-          content += String(mqtt_connections,DEC);
+          content += "  - conn.retry: ";
+          content += String(mqtt_connections, DEC);
           content += "</li>";
-        }
-//        content += "</li>";
 
-        if (mqttopen > 0)
-        {
-          content += " - ";
-          if (domoticMode == 'd')
-            content += " mode: DOMOTICZ";
-          else if (domoticMode == 'h')
-            content += " mode: HOMEASSISTANT";
-          else if (domoticMode == 'D')
-            content += " mode: DOMOTICZ 1-2";
-          else if (domoticMode == 'H')
-            content += " mode: HOMEASSISTANT 1-2";
-          else
-            content += "mqtt model: GENERIC";
-          content += "</li>";
+          // Diagnostica MQTT
+          content += "<li>Current MQTT drop/error: <b>";
+          content += getMqttError(currMqttError);
+          content += "</b></li>";
+          if (lastMqttError != 0)
+          {
+            content += "<li>  Previous MQTT error: ";
+            content += getMqttError(lastMqttError);
+            content += "</li>";
+          }
+          content += "<li>MQTT publish ok : <b>";
+          content += String(mqtt_pub_ok);
+          content += "</b>  - error: <b>";
+          content += String(mqtt_pub_errors);
+          content += "</b></li>";
         }
+
+        // Diagnostica Sistema (Uptime + Motivo Riavvio)
+        content += "<li>Uptime: <b>";
+        content += getUptimeStr();
+        content += "</b> - Last Reset: <b>";
+        content += getResetReasonStr();
+        content += "</b></li>";
+
+
+
 
         if ((mqttopen > 0) || (alexaParam == 'y'))
         {
@@ -3258,6 +3609,13 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
 
 //        content += "</ol>";
 
+      if (ee_error)
+      {
+        content += "<li>";
+        content += "EEPROM ERROR: ";
+        content += String(ee_error,HEX);
+        content += "</li>";
+      }
 
 
     content += "</pre>"; // Chiudiamo il blocco preformattato
@@ -3341,6 +3699,12 @@ a_server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request) {
     content += "</pre>"; // Chiudiamo il blocco preformattato
 
 
+
+    content += "<h3>Contenuto NVS</h3>";
+//    content += "<pre style='background:#222; padding:10px; border-radius:4px; color:#fff;'>";
+    content += "<pre style='background: #ffffff; padding: 10px; border: 1px solid #ccc; border-radius: 4px; color: #000000; font-family: monospace;'>";
+    content += getReportNVS();
+    content += "</pre>"; // Chiudiamo il blocco preformattato
 
 
 
@@ -3794,7 +4158,8 @@ a_server.on("/help", HTTP_GET, [] (AsyncWebServerRequest *request)
           WriteEEP(alex[0], E_ALEXA);
           content = "{\"Success\":\"saved to eeprom ";
 
-          EEPROM.commit();
+          if (!EEPROM.commit())
+              ee_error |= 0x02;
           content += " ... please use .../reset?device=esp    to boot into new mqtt broker\"}";
           statusCode = 200;
         }
@@ -3836,7 +4201,8 @@ a_server.on("/help", HTTP_GET, [] (AsyncWebServerRequest *request)
 
       WriteEEP(httpCallback, E_CALLBACK);
     //  WriteStream(httpCallback, E_CALLBACK, 98);
-      EEPROM.commit();
+      if (!EEPROM.commit())
+          ee_error |= 0x02;
 
       content = "{\"Status\":\"OK\"}";
       statusCode = 200;
@@ -4116,7 +4482,11 @@ void ConnectToRouter(String esid, String epass)
 
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
 
-  // =========================================================================================
+  WiFi.setSleep(false);
+
+  espClient.setTimeout(3000); // 3000 millisecondi = 3 secondi (su WiFiClient dell'ESP32)
+
+// =========================================================================================
 
     if ((local_ip[0] > 0) && (local_ip[0] < 255))
     {
@@ -4568,7 +4938,8 @@ void setup() {
   pinMode(JMP, INPUT);
 #endif
    
-  EEPROM.begin(MAXEEPROM);
+  if (!EEPROM.begin(MAXEEPROM))
+      ee_error = 0x01;
   
   char eeSignature = EEPROM.read(E_EESIGNATURE);
   if (eeSignature == EESIGNATURE_FROM)
@@ -4595,7 +4966,8 @@ void setup() {
 	EEPROM.write(E_MQTT_PERSISTENCE, 'y');
 	EEPROM.write(E_ALEXA, 'n');
 	
-    EEPROM.commit();  
+    if (!EEPROM.commit())
+       ee_error |= 0x02;
   }
 //===============================================================================
 
@@ -4633,7 +5005,8 @@ void setup() {
       EEPROM.write(we, 0);
       we++;
     }
-    EEPROM.commit();
+    if (!EEPROM.commit())
+        ee_error |= 0x02;
 #ifdef VERBOSE
     Serial.println("e: eeprom init OK");
     Serial.println("Forced AP mode");
@@ -4820,7 +5193,7 @@ void setup() {
   Serial.println(udpLocalPort);
 #endif
 
-  inizializza_e_leggi_dispositivi_preferences();
+  carica_dispositivi_preferences();
 
   if ((serIniOption != 'a') && (esid.length() > 1 ))
 // =========================================================================================
@@ -4887,7 +5260,8 @@ void setup() {
         immediateSend();
 
         ArduinoOTAflag = 1;
-        EEPROM.commit();
+        if (!EEPROM.commit())
+          ee_error |= 0x02;
       });
 
       ArduinoOTA.onEnd([]() {
@@ -5254,7 +5628,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 		String topic = COVERPCT_STATE;
 		topic += nomeDevice;
 		const char* cTopic = topic.c_str();
-		client.publish(cTopic, actionc, mqtt_persistence);
+		mqtt_publish(cTopic, actionc, mqtt_persistence);
 	}  // 'u'
 	else
     if (replyBuffer[1] == 'm')    //'m': posizione dimmer//
@@ -5273,7 +5647,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
         String topic = BRIGHT_STATE;
         topic += nomeDevice;
         const char* cTopic = topic.c_str();
-        client.publish(cTopic, actionc, mqtt_persistence);
+        mqtt_publish(cTopic, actionc, mqtt_persistence);
     }    
 	return 0;    
   } // replyLen==4 - 5  && replyBuffer == 0xF3-F4
@@ -5328,7 +5702,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 	        
 			cPayload = payload.c_str();
 			cTopic = topic.c_str();
-			client.publish(cTopic, cPayload, mqtt_persistence);
+			mqtt_publish(cTopic, cPayload, mqtt_persistence);
 		}
 #ifdef TERMO_NEW
 		else
@@ -5353,7 +5727,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 	        
 			cPayload = payload.c_str();
 			cTopic = topic.c_str();
-			client.publish(cTopic, cPayload, mqtt_persistence);
+			mqtt_publish(cTopic, cPayload, mqtt_persistence);
 		}
 		else
 		if (replyBuffer[2] == 0xB7)  // stato sonda ------ B7 zz 30 Fx
@@ -5395,7 +5769,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 			{
 				cPayload = payload.c_str();
 				cTopic = topic.c_str();
-				client.publish(cTopic, cPayload, mqtt_persistence);
+				mqtt_publish(cTopic, cPayload, mqtt_persistence);
 			}
 		}
 #endif
@@ -5432,7 +5806,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 		{
 			cPayload = payload.c_str();
 			cTopic = topic.c_str();
-			client.publish(cTopic, cPayload, mqtt_persistence);
+			mqtt_publish(cTopic, cPayload, mqtt_persistence);
 		}
 		else
 		{
@@ -5460,7 +5834,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 			{
 				cPayload = payload.c_str();
 				cTopic = topic.c_str();
-				client.publish(cTopic, cPayload, mqtt_persistence);
+				mqtt_publish(cTopic, cPayload, mqtt_persistence);
 			}
 		}
 	}
@@ -5495,7 +5869,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 		{
 			cPayload = payload.c_str();
 			cTopic = topic.c_str();
-			client.publish(cTopic, cPayload, mqtt_persistence);
+			mqtt_publish(cTopic, cPayload, mqtt_persistence);
 		}
 		else
 		{
@@ -5524,7 +5898,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 			{
 				cPayload = payload.c_str();
 				cTopic = topic.c_str();
-				client.publish(cTopic, cPayload, mqtt_persistence);
+				mqtt_publish(cTopic, cPayload, mqtt_persistence);
 			}
 		}
 	}
@@ -5601,7 +5975,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
                 {
                   cPayload = payload.c_str();
                   cTopic = topic.c_str();
-                  client.publish(cTopic, cPayload, mqtt_persistence);
+                  mqtt_publish(cTopic, cPayload, mqtt_persistence);
                 }
               }     //endif dimmer cover
             }   // end valido
@@ -5729,12 +6103,12 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
           {
               char cPayload[24];
               sprintf(cPayload, "UNKNOWN: %02X %02X %02X %02X", replyBuffer[1], replyBuffer[2], replyBuffer[3], replyBuffer[4]);  // to
-              client.publish(cTopic, cPayload, 0);
+              mqtt_publish(cTopic, cPayload, 0);
           }
           else
           {
               const char* cPayload = payload.c_str();
-              client.publish(cTopic, cPayload, mqtt_persistence);
+              mqtt_publish(cTopic, cPayload, mqtt_persistence);
           }
       }       // evitare doppioni & device valido
     } // <-replyBuffer[4] == 0x12---------------------comando----------------------------
@@ -5769,7 +6143,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
 #endif
           
             sprintf(cPayload, "%02X%02X%02X", replyBuffer[3], replyBuffer[4], replyBuffer[5]);
-            client.publish(cTopic, cPayload, mqtt_persistence);
+            mqtt_publish(cTopic, cPayload, mqtt_persistence);
           }
 
           device = replyBuffer[3];            // FROM
@@ -5781,7 +6155,7 @@ uint8_t scs_tratta_messaggi_per_mqtt(void)
             const char* cTopic = topic.c_str();
             char cPayload[24];
             sprintf(cPayload, "%02X%02X%02X", replyBuffer[2], replyBuffer[4], replyBuffer[5]);
-            client.publish(cTopic, cPayload, mqtt_persistence);
+            mqtt_publish(cTopic, cPayload, mqtt_persistence);
           }
 
       } // generic device
@@ -6554,7 +6928,7 @@ void scs_tratta_messaggi_per_my_domotic_new(void)
           
           
             sprintf(cPayload, "%02X%02X%02X", replyBuffer[3], replyBuffer[4], replyBuffer[5]);
-            client.publish(cTopic, cPayload, mqtt_persistence);
+            mqtt_publish(cTopic, cPayload, mqtt_persistence);
           }
 
           device = replyBuffer[3];            // FROM
@@ -6568,7 +6942,7 @@ void scs_tratta_messaggi_per_my_domotic_new(void)
             const char* cTopic = topic.c_str();
             char cPayload[24];
             sprintf(cPayload, "%02X%02X%02X", replyBuffer[2], replyBuffer[4], replyBuffer[5]);
-            client.publish(cTopic, cPayload, mqtt_persistence);
+            mqtt_publish(cTopic, cPayload, mqtt_persistence);
           }
 
       } // generic device
@@ -6592,7 +6966,7 @@ void scs_tratta_messaggi_per_my_domotic_new(void)
 
 // -----------------------------------------------------------------------------------------------------------------------------------------------
 void loop() {
-  now = (signed int)millis();
+  now = (unsigned int)millis();
 
 #ifdef DEBUG
   counter++;
@@ -6958,7 +7332,8 @@ if (sm_picprog == PICPROG_FREE) {
       String ecommit = tcpJarg(tcpBuffer,(char *) "\"commit\"");
       if (ecommit == "true")
       {
-        EEPROM.commit();
+          if (!EEPROM.commit())
+              ee_error |= 0x02;
       }
 
 //      String freq = tcpJarg(tcpBuffer,"\"frequency\"");
@@ -7101,6 +7476,11 @@ if (sm_picprog == PICPROG_FREE) {
   // ======================================= MQTT KEEP ALIVE ===========================================
   if (mqttopen != 0)
   {
+    mqtt_keepalive();
+  }
+
+  /*
+  {
 
     if (mqttopen == 3)
     {
@@ -7152,7 +7532,7 @@ if (sm_picprog == PICPROG_FREE) {
     }
   }
   // ===================================== END MQTT KEEP ALIVE ===========================================
-
+*/
 
 
   if (udpopen == 1)
